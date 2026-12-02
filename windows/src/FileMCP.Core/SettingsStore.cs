@@ -18,6 +18,7 @@ public sealed class SettingsStore
     }
 
     public string FilePath => _path;
+    public string ProjectsPath => Path.Combine(Path.GetDirectoryName(_path)!, "projects.json");
 
     public FileMcpSettings Load()
     {
@@ -34,11 +35,51 @@ public sealed class SettingsStore
         catch (JsonException ex) { throw new FileMcpException("Could not read FileMCP settings: " + ex.Message); }
     }
 
-    public void Save(FileMcpSettings settings)
+    public void Save(FileMcpSettings settings) => Write(_path, settings);
+
+    internal FileMcpProjectSettings[] LoadProjects()
     {
-        var directory = Path.GetDirectoryName(_path)!; Directory.CreateDirectory(directory);
-        var temp = _path + ".tmp-" + Guid.NewGuid().ToString("N");
-        try { File.WriteAllText(temp, JsonSerializer.Serialize(settings, JsonOptions)); File.Move(temp, _path, true); }
+        using var lease = AcquireProjectsLock();
+        if (File.Exists(ProjectsPath)) return ReadProjects();
+        FileMcpProjectSettings[] migrated = [new(Guid.NewGuid(), "Default project", Load(), UsesLegacyCredential: true)];
+        Write(ProjectsPath, migrated);
+        return migrated;
+    }
+
+    private FileMcpProjectSettings[] ReadProjects()
+    {
+        try
+        {
+            var projects = JsonSerializer.Deserialize<FileMcpProjectSettings[]>(File.ReadAllText(ProjectsPath), JsonOptions);
+            if (projects is not { Length: > 0 } || projects.Any(project => project is null || project.Id == Guid.Empty ||
+                string.IsNullOrWhiteSpace(project.Name) || project.Settings is null) || projects.Select(project => project.Id).Distinct().Count() != projects.Length ||
+                projects.Count(project => project.UsesLegacyCredential) > 1)
+                throw new JsonException("Expected a project list with unique IDs and settings.");
+            return projects;
+        }
+        catch (JsonException ex) { throw new FileMcpException("Could not read FileMCP projects: " + ex.Message); }
+    }
+
+    internal void SaveProjects(IEnumerable<FileMcpProjectSettings> expected, IEnumerable<FileMcpProjectSettings> updated)
+    {
+        using var lease = AcquireProjectsLock();
+        if (!File.Exists(ProjectsPath) || !ReadProjects().SequenceEqual(expected))
+            throw new FileMcpException("The project list changed in another FileMCP instance. Reopen FileMCP before saving changes.");
+        Write(ProjectsPath, updated);
+    }
+
+    private FileStream AcquireProjectsLock()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        try { return new FileStream(ProjectsPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException ex) { throw new FileMcpException("Could not lock the project list: " + ex.Message); }
+    }
+
+    private static void Write<T>(string path, T value)
+    {
+        var directory = Path.GetDirectoryName(path)!; Directory.CreateDirectory(directory);
+        var temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        try { File.WriteAllText(temp, JsonSerializer.Serialize(value, JsonOptions)); File.Move(temp, path, true); }
         finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
     }
 }

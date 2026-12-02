@@ -5,67 +5,43 @@ namespace FileMCP.Core;
 
 internal sealed class ProfileLock : IDisposable
 {
-    private const string InUseMessage = "This tunnel profile is already in use by another FileMCP instance.";
-    private readonly Mutex? _mutex;
-    private readonly string? _lockPath;
+    private readonly string _inUseMessage;
+    private readonly string _lockPath;
+    private readonly FileStreamOptions _lockOptions;
     private FileStream? _lockFile;
-    private bool _held;
 
-    public ProfileLock(string profile)
+    public ProfileLock(string profile, bool tunnel = false)
     {
-        var hash = Fnv1A64(Encoding.UTF8.GetBytes(profile));
-        if (OperatingSystem.IsWindows())
+        var identity = FileMcpPlatform.IsWindows ? profile.ToUpperInvariant() : profile;
+        var hash = Fnv1A64(Encoding.UTF8.GetBytes(identity));
+        var kind = tunnel ? "tunnel" : "profile";
+        _inUseMessage = $"This tunnel{(tunnel ? "" : " profile")} is already in use by another FileMCP connection.";
+        var directory = Path.Combine(FileMcpPlatform.IsWindows ? FileMcpPlatform.DataDirectory : FileMcpPlatform.RuntimeDirectory, "locks");
+        FileMcpPlatform.EnsurePrivateDirectory(directory);
+        _lockPath = Path.Combine(directory, $"{kind}-{hash:x16}.lock");
+        // FileShare.None also uses an exclusive flock on Unix, with ownership tied to the handle.
+        _lockOptions = new FileStreamOptions
         {
-            _mutex = new Mutex(false, $@"Local\FileMCP-profile-{hash:x16}");
-        }
-        else
-        {
-            // Like the macOS app: an advisory flock that the kernel drops automatically if FileMCP dies.
-            var directory = Path.Combine(FileMcpPlatform.RuntimeDirectory, "locks");
-            FileMcpPlatform.EnsurePrivateDirectory(directory);
-            _lockPath = Path.Combine(directory, $"profile-{hash:x16}.lock");
-            // .NET maps FileShare.None to flock(LOCK_EX | LOCK_NB) on Unix.
-            _lockOptions = new FileStreamOptions
-            {
-                Mode = FileMode.OpenOrCreate,
-                Access = FileAccess.ReadWrite,
-                Share = FileShare.None,
-                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
-            };
-        }
+            Mode = FileMode.OpenOrCreate,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.None,
+        };
+        if (!OperatingSystem.IsWindows()) _lockOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
     }
-
-    private readonly FileStreamOptions? _lockOptions;
 
     public void Acquire()
     {
-        if (_held) return;
-        if (_mutex is not null)
+        if (_lockFile is not null) return;
+        try
         {
-            try { _held = _mutex.WaitOne(0); }
-            catch (AbandonedMutexException) { _held = true; }
+            _lockFile = new FileStream(_lockPath, _lockOptions);
         }
-        else
-        {
-            try
-            {
-                _lockFile = new FileStream(_lockPath!, _lockOptions!);
-                _lockFile.SetLength(0);
-                var pid = Encoding.ASCII.GetBytes(Environment.ProcessId + "\n");
-                _lockFile.Write(pid); _lockFile.Flush();
-                _held = true;
-            }
-            catch (IOException) { _lockFile?.Dispose(); _lockFile = null; _held = false; }
-            catch (UnauthorizedAccessException ex) { throw new FileMcpException("Could not lock the tunnel profile: " + ex.Message); }
-        }
-        if (!_held) throw new FileMcpException(InUseMessage);
+        catch (IOException) { throw new FileMcpException(_inUseMessage); }
+        catch (UnauthorizedAccessException ex) { throw new FileMcpException("Could not lock the tunnel connection: " + ex.Message); }
     }
 
     public void Dispose()
     {
-        if (_held && _mutex is not null) { try { _mutex.ReleaseMutex(); } catch { } }
-        _held = false;
-        _mutex?.Dispose();
         _lockFile?.Dispose(); _lockFile = null;
     }
 
@@ -87,6 +63,8 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
     private LocalMcpServer? _server;
     private ManagedProcess? _tunnelProcess;
     private ProfileLock? _profileLock;
+    private ProfileLock? _tunnelLock;
+    private long _tunnelAttempt;
     private readonly SystemSleepGuard _sleepGuard = new();
     private bool _requestedStop;
 
@@ -111,6 +89,7 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
             {
                 var healthAddress = ValidateConfiguration(configuration);
                 _profileLock = new ProfileLock(configuration.Profile); _profileLock.Acquire();
+                _tunnelLock = new ProfileLock(configuration.TunnelId, tunnel: true); _tunnelLock.Acquire();
                 var localAuthToken = MakeLocalAuthToken();
                 _server = new LocalMcpServer(configuration.Port, configuration.AllowedDirectory, configuration.GitUserName, configuration.GitUserEmail, configuration.EnableCommands, localAuthToken, EmitLog);
                 await _server.StartAsync(cancellationToken).ConfigureAwait(false);
@@ -123,7 +102,7 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
 
                 EmitLog("Configuring Secure MCP Tunnel…\n");
                 var initResult = await ProcessRunner.RunAsync(tunnelClient,
-                    ["init", "--sample", "sample_mcp_remote_no_auth", "--profile", configuration.Profile, "--profile-dir", profileDirectory, "--force", "--tunnel-id", configuration.TunnelId, "--mcp-server-url", $"http://127.0.0.1:{configuration.Port}/mcp", "--health-listen-addr", healthAddress],
+                    ["init", "--sample", "sample_mcp_remote_no_auth", "--profile", configuration.Profile, "--profile-dir", profileDirectory, "--force", "--tunnel-id", configuration.TunnelId, "--mcp-server-url", $"http://127.0.0.1:{_server.BoundPort}/mcp", "--health-listen-addr", healthAddress],
                     environment: environment, timeoutSeconds: 30, outputLimitBytes: 250_000, cancellationToken: cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested(); RequireSuccess(initResult, "tunnel-client init", sensitive);
 
@@ -133,11 +112,12 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
                     environment: environment, timeoutSeconds: 30, outputLimitBytes: 250_000, cancellationToken: cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested(); RequireSuccess(doctorResult, "tunnel-client doctor", sensitive);
 
+                var attempt = ++_tunnelAttempt;
                 _tunnelProcess = ProcessRunner.StartManaged(tunnelClient,
                     ["run", "--profile", configuration.Profile, "--profile-dir", profileDirectory, "--health-listen-addr", healthAddress],
                     null, environment,
                     text => EmitLog(Redact(text, sensitive)),
-                    exitCode => _ = Task.Run(() => TunnelDidExitAsync(exitCode)));
+                    exitCode => _ = Task.Run(() => TunnelDidExitAsync(attempt, exitCode)));
                 SetState(LocalMcpRuntimeState.Running);
                 EmitLog($"OpenAI Secure MCP Tunnel started. Command execution: {(configuration.EnableCommands ? "enabled" : "disabled")}.\n");
             }
@@ -177,13 +157,13 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
         finally { _serial.Release(); }
     }
 
-    private async Task TunnelDidExitAsync(int exitCode)
+    private async Task TunnelDidExitAsync(long attempt, int exitCode)
     {
         await _serial.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_tunnelProcess is null && State.Status == LocalMcpRuntimeStatus.Stopped) return;
-            _tunnelProcess?.Dispose(); _tunnelProcess = null; _server?.Stop(); _server = null; _profileLock?.Dispose(); _profileLock = null;
+            if (attempt != _tunnelAttempt) return;
+            CleanupRuntime();
             if (_requestedStop) { _requestedStop = false; SetState(LocalMcpRuntimeState.Stopped); EmitLog("Tunnel stopped.\n"); }
             else if (exitCode == 0) { SetState(LocalMcpRuntimeState.Stopped); EmitLog("Tunnel stopped.\n"); }
             else { var message = $"Tunnel stopped unexpectedly (exit status {exitCode})."; SetState(LocalMcpRuntimeState.Failed(message)); EmitLog(message + "\n"); }
@@ -198,7 +178,11 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
 
     private void CleanupRuntime()
     {
-        _server?.Stop(); _server = null; _tunnelProcess?.Dispose(); _tunnelProcess = null; _profileLock?.Dispose(); _profileLock = null;
+        _tunnelAttempt++;
+        _server?.Stop(); _server = null;
+        _tunnelProcess?.Dispose(); _tunnelProcess = null;
+        _tunnelLock?.Dispose(); _tunnelLock = null;
+        _profileLock?.Dispose(); _profileLock = null;
     }
 
     public static string ValidateConfiguration(LocalMcpConfiguration configuration)
@@ -207,7 +191,6 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(value)) throw new FileMcpException($"{label} cannot be empty.");
         if (!IsValidTunnelId(configuration.TunnelId)) throw new FileMcpException("Tunnel ID must match tunnel_<32 lowercase letters or digits>.");
         if (!IsValidProfileName(configuration.Profile)) throw new FileMcpException("Profile must start with a letter or number and contain only letters, numbers, '.', '_' or '-' (maximum 128 characters).");
-        if (configuration.Port == 0) throw new FileMcpException("MCP port must be between 1 and 65535.");
         return NormalizeHealthAddress(configuration.HealthAddress) ?? throw new FileMcpException("Health listener must use localhost, 127.0.0.1, or [::1] with a port from 0 to 65535.");
     }
 
@@ -278,5 +261,11 @@ public sealed class LocalMcpRuntime : IAsyncDisposable
         StateChanged?.Invoke(state);
     }
 
-    public async ValueTask DisposeAsync() { await ShutdownAsync().ConfigureAwait(false); _sleepGuard.Dispose(); _serial.Dispose(); _startupCts?.Dispose(); }
+    public async ValueTask DisposeAsync()
+    {
+        await ShutdownAsync().ConfigureAwait(false);
+        _sleepGuard.Dispose();
+        _startupCts?.Dispose();
+        // A queued process-exit callback can still read the attempt under this gate.
+    }
 }

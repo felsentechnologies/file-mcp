@@ -32,6 +32,28 @@ func runLogRegressionChecks() {
     MainViewController.checkLogs()
     MainViewController.checkInterface()
     MainViewController.checkCompactLayoutMatrix()
+    checkProjectPreferences()
+}
+
+private func checkProjectPreferences() {
+    let suite = "filemcp-project-test-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    let first = ProjectCatalog(defaults: defaults).projects[0]
+    let legacy = ProjectPreferences(namespace: nil, defaults: defaults)
+    let second = FileMCPProject(id: UUID(), name: "Another project", usesLegacyConfiguration: false)
+    let settings = ProjectPreferences(namespace: second.namespace, defaults: defaults)
+    defer { defaults.removePersistentDomain(forName: suite); settings.reset() }
+    legacy.save([ConfigKey.tunnelID: "tunnel_legacy", ConfigKey.enableCommands: true])
+    precondition(first.usesLegacyConfiguration && first.namespace == nil)
+    precondition(settings.string(forKey: ConfigKey.tunnelID) == nil && !settings.bool(forKey: ConfigKey.enableCommands))
+    settings.save([ConfigKey.tunnelID: "tunnel_second", ConfigKey.enableCommands: false])
+    let catalog = ProjectCatalog(defaults: defaults)
+    precondition(catalog.projects[0].id == first.id, "the migrated project keeps its ID")
+    try! catalog.save([first, second])
+    precondition(ProjectCatalog(defaults: defaults).projects.map(\.id) == [first.id, second.id])
+    settings.reset()
+    precondition(legacy.string(forKey: ConfigKey.tunnelID) == "tunnel_legacy" && legacy.bool(forKey: ConfigKey.enableCommands))
+    print("PASS: project catalog migration, independent preferences, scoped reset")
 }
 
 extension MainViewController {

@@ -2,7 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="FileMCP.Linux.MainWindow"
         Title="FileMCP"
-        Width="620" Height="560" MinWidth="560" MinHeight="520"
+        Width="620" Height="625" MinWidth="560" MinHeight="585"
         WindowStartupLocation="CenterScreen"
         Icon="avares://FileMCP/Assets/filemcp-256.png">
     <Window.Styles>
@@ -15,8 +15,18 @@
         </Style>
     </Window.Styles>
 
-    <Grid Margin="16" RowDefinitions="*,Auto">
-        <TabControl x:Name="MainTabs" Grid.Row="0" Margin="0,0,0,12">
+    <Grid Margin="16" RowDefinitions="Auto,*,Auto">
+        <StackPanel Margin="0,0,0,12" Spacing="5">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+                <TextBlock Classes="label" Text="Project" Margin="0,0,8,0"/>
+                <ComboBox x:Name="ProjectPicker" Grid.Column="1" Margin="0,0,8,0" HorizontalAlignment="Stretch"
+                          AutomationProperties.Name="Project" SelectionChanged="ProjectPicker_SelectionChanged"/>
+                <Button x:Name="AddProjectButton" Grid.Column="2" Content="Add project" Margin="0,0,8,0" Click="AddProject_Click"/>
+                <Button x:Name="RemoveProjectButton" Grid.Column="3" Content="Remove…" Click="RemoveProject_Click"/>
+            </Grid>
+            <TextBlock x:Name="ProjectDirectoryText" Foreground="Gray" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+        <TabControl x:Name="MainTabs" Grid.Row="1" Margin="0,0,0,12">
             <TabItem Header="Connection" x:Name="ConnectionTab">
                 <Grid Margin="4,16,4,4" ColumnDefinitions="150,*"
                       RowDefinitions="Auto,10,Auto,Auto,18,Auto,18,Auto,18,Auto">
@@ -53,6 +63,10 @@
             <TabItem Header="Settings" x:Name="SettingsTab">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="4,16,4,4">
+                        <Grid ColumnDefinitions="150,*" Margin="0,0,0,10">
+                            <TextBlock Classes="label" Text="Project name"/>
+                            <TextBox x:Name="ProjectNameBox" Grid.Column="1"/>
+                        </Grid>
                         <Grid ColumnDefinitions="150,*,Auto">
                             <TextBlock Grid.Column="0" Classes="label" Text="Shared directory"/>
                             <TextBox x:Name="DirectoryBox" Grid.Column="1" Margin="0,0,8,0"/>
@@ -60,7 +74,7 @@
                         </Grid>
 
                         <CheckBox x:Name="EnableCommandsCheckBox" Margin="150,14,0,0" Content="Allow shell commands"
-                                  ToolTip.Tip="Allow FileMCP to run shell commands with your Linux user's permissions."/>
+                                  ToolTip.Tip="Reconnect FileMCP and refresh its tools in ChatGPT after changing this setting."/>
                         <TextBlock Margin="150,4,0,0" Classes="hint"
                                    Text="Allows ChatGPT to run commands through your login shell ($SHELL -lc) with your Linux user's permissions. Enable only for workspaces you trust."/>
 
@@ -71,7 +85,7 @@
                                 <TextBox x:Name="ProfileBox" Grid.Row="0" Grid.Column="1"
                                          ToolTip.Tip="Letters, numbers, '.', '_' or '-', maximum 128 characters."/>
                                 <TextBlock Grid.Row="2" Grid.Column="0" Classes="label" Text="MCP port"/>
-                                <TextBox x:Name="PortBox" Grid.Row="2" Grid.Column="1"/>
+                                <TextBox x:Name="PortBox" Grid.Row="2" Grid.Column="1" ToolTip.Tip="Use 0 to assign an available loopback port automatically."/>
                                 <TextBlock Grid.Row="4" Grid.Column="0" Classes="label" Text="Health listener"/>
                                 <TextBox x:Name="HealthAddressBox" Grid.Row="4" Grid.Column="1"
                                          ToolTip.Tip="Loopback only. Port 0 requests an ephemeral tunnel-client health/admin port."/>
@@ -96,7 +110,7 @@
             </TabItem>
         </TabControl>
 
-        <Grid Grid.Row="1" ColumnDefinitions="*,Auto">
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
             <TextBlock x:Name="CloseHintText" Grid.Column="0" Classes="hint" VerticalAlignment="Center" Margin="0,0,12,0"
                        Text="Closing the window keeps FileMCP running in the background."/>
             <Button Grid.Column="1" Content="Quit FileMCP" Click="Quit_Click"/>

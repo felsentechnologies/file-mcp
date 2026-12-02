@@ -220,9 +220,13 @@ swiftc -o "$TMP_DIR/process-test" \
 cat >"$TMP_DIR/tunnel-client" <<'SH'
 #!/bin/sh
 profile_dir=
+profile=
+mcp_server_url=
 previous=
 for argument in "$@"; do
     if [ "$previous" = "--profile-dir" ]; then profile_dir="$argument"; fi
+    if [ "$previous" = "--profile" ]; then profile="$argument"; fi
+    if [ "$previous" = "--mcp-server-url" ]; then mcp_server_url="$argument"; fi
     previous="$argument"
 done
 if [ -n "${MCP_TEST_PROFILE_DIR_EXPECTED:-}" ] && [ "$profile_dir" != "$MCP_TEST_PROFILE_DIR_EXPECTED" ]; then
@@ -252,6 +256,9 @@ case "$1" in
             ''|*[!0-9a-f]*) echo invalid-local-auth-token >&2; exit 3 ;;
         esac
         [ "${#FILEMCP_LOCAL_AUTH_TOKEN}" -eq 64 ] || { echo bad-local-auth-token-length >&2; exit 3; }
+        if [ -n "${MCP_TEST_PROJECT_CAPTURE_DIR:-}" ]; then
+            (umask 077; printf '%s\n' "$mcp_server_url" "$FILEMCP_LOCAL_AUTH_TOKEN" > "$MCP_TEST_PROJECT_CAPTURE_DIR/$profile")
+        fi
         if [ "${MCP_TEST_SLOW_INIT:-0}" = "1" ]; then sleep 10; fi
         echo "init-ok ${CONTROL_PLANE_API_KEY:-} ${FILEMCP_LOCAL_AUTH_TOKEN:-}"
         exit 0
@@ -680,6 +687,7 @@ print("cloudflare-cli-management: ok")
 print("runtime-cloudflare-provider: ok")
 SWIFT
 
+cat tests/SwiftProjectRuntimeChecks.swift >> "$TMP_DIR/main.swift"
 swiftc -framework Network -framework Security -o "$TMP_DIR/runtime-test" \
     macos/ProcessRunner.swift \
     macos/Ripgrep.swift \
@@ -957,14 +965,13 @@ try FileManager.default.createSymbolicLink(
 let localAuthToken = String(repeating: "a", count: 64)
 
 do {
-    let invalidPortServer = try LocalMCPServer(
+    let automaticPortServer = try LocalMCPServer(
         port: 0, allowedDirectory: root.path, gitUserName: "", gitUserEmail: "",
         enableCommands: false, localAuthToken: localAuthToken, log: { _ in }
     )
-    try invalidPortServer.start()
-    preconditionFailure("port 0 must be rejected")
-} catch {
-    // Expected: the tunnel needs a stable non-zero local port.
+    try automaticPortServer.start()
+    precondition((automaticPortServer.boundPort ?? 0) > 0, "port 0 must bind an available loopback port")
+    automaticPortServer.stop()
 }
 
 let safeGitServer = try LocalMCPServer(

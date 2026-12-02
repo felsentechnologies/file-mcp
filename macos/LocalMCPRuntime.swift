@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Darwin
 import Security
 
@@ -39,9 +40,11 @@ enum LocalMCPRuntimeState: Equatable {
 
 private final class ProfileLock {
     private let path: String
+    private let item: String
     private var descriptor: Int32 = -1
 
-    init(profile: String) {
+    init(profile: String, item: String = "tunnel profile") {
+        self.item = item
         let digest = profile.utf8.reduce(UInt64(1469598103934665603)) { hash, byte in
             (hash ^ UInt64(byte)) &* 1099511628211
         }
@@ -65,7 +68,7 @@ private final class ProfileLock {
                 throw NSError(
                     domain: "FileMCP",
                     code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "This tunnel profile is already in use by another FileMCP instance."]
+                    userInfo: [NSLocalizedDescriptionKey: "This \(item) is already in use by another FileMCP connection."]
                 )
             }
             throw lockError("Could not acquire the profile lock", code: code)
@@ -110,6 +113,8 @@ final class LocalMCPRuntime {
     private var server: LocalMCPServer?
     private var tunnelProcess: ManagedProcess?
     private var profileLock: ProfileLock?
+    private var endpointLock: ProfileLock?
+    private var cloudflareTunnelLock: ProfileLock?
     private var sleepActivity: NSObjectProtocol?
     private var requestedStop = false
     private let recentOutputLock = NSLock()
@@ -170,16 +175,7 @@ final class LocalMCPRuntime {
 
     private func shutdownOnQueue() {
         tunnelProcess?.stopSynchronously()
-        removeCloudflaredTokenFile()
-        server?.stop()
-        server = nil
-        profileLock?.release()
-        profileLock = nil
-
-        if tunnelProcess == nil {
-            setStopRequested(false)
-            setState(.stopped)
-        }
+        finishStop()
     }
 
     private func startOnQueue(_ configuration: LocalMCPConfiguration) {
@@ -199,9 +195,13 @@ final class LocalMCPRuntime {
             let lock = ProfileLock(profile: configuration.profile)
             try lock.acquire()
             profileLock = lock
+            let isCloudflare = configuration.provider == .cloudflare
+            let endpoint = isCloudflare ? "cloudflare:\(configuration.cloudflareHostname.lowercased())" : "openai:\(configuration.tunnelID)"
+            let endpointLock = ProfileLock(profile: endpoint, item: isCloudflare ? "public hostname" : "tunnel")
+            try endpointLock.acquire()
+            self.endpointLock = endpointLock
 
             let localAuthToken = try makeLocalAuthToken()
-            let isCloudflare = configuration.provider == .cloudflare
             let oauth: LocalMCPOAuthServer?
             if isCloudflare && !configuration.allowCloudflareURLSecret {
                 let permissions = "Read, edit and delete files in the shared folder."
@@ -236,6 +236,9 @@ final class LocalMCPRuntime {
             }
 
             let tunnelClient = try tunnelClientPath()
+            guard let boundPort = server.boundPort else {
+                throw NSError(domain: "FileMCP", code: 1, userInfo: [NSLocalizedDescriptionKey: "The local MCP server has no bound port."])
+            }
             let profileDirectory = try tunnelProfileDirectory()
             var environment = tunnelClientEnvironment(
                 apiKey: configuration.apiKey,
@@ -253,7 +256,7 @@ final class LocalMCPRuntime {
                 "--profile-dir", profileDirectory,
                 "--force",
                 "--tunnel-id", configuration.tunnelID,
-                "--mcp-server-url", "http://127.0.0.1:\(configuration.port)/mcp",
+                "--mcp-server-url", "http://127.0.0.1:\(boundPort)/mcp",
                 "--health-listen-addr", healthAddress,
             ]
             emitLog("Configuring Secure MCP Tunnel…\n")
@@ -292,6 +295,7 @@ final class LocalMCPRuntime {
             }
             try requireSuccess(doctorResult, operation: "tunnel-client doctor", sensitiveValues: sensitiveValues)
 
+            let attempt = tunnelAttempt
             let managed = try ProcessRunner.startManaged(
                 executable: tunnelClient,
                 arguments: [
@@ -310,7 +314,7 @@ final class LocalMCPRuntime {
                 },
                 onExit: { [weak self] exitCode in
                     self?.queue.async {
-                        self?.tunnelDidExit(exitCode: exitCode)
+                        self?.tunnelDidExit(attempt: attempt, exitCode: exitCode)
                     }
                 }
             )
@@ -322,12 +326,7 @@ final class LocalMCPRuntime {
                 finishStop()
                 return
             }
-            server?.stop()
-            server = nil
-            tunnelProcess = nil
-            removeCloudflaredTokenFile()
-            profileLock?.release()
-            profileLock = nil
+            clearConnection()
             setState(.failed(error.localizedDescription))
             emitLog("ERROR: \(error.localizedDescription)\n")
         }
@@ -336,14 +335,31 @@ final class LocalMCPRuntime {
     private func startCloudflared(_ configuration: LocalMCPConfiguration) throws {
         let cloudflared = try CloudflareCLI.locate()
         let isNamedTunnel = Self.isCloudflareTunnelName(configuration.cloudflareToken)
+        let credentials = isNamedTunnel
+            ? try CloudflareCLI.credentialsPath(tunnel: configuration.cloudflareToken, shouldCancel: { [weak self] in self?.isStopRequested ?? true })
+            : nil
+        let identifier: String
+        if let credentials {
+            identifier = URL(fileURLWithPath: credentials).deletingPathExtension().lastPathComponent.lowercased()
+        } else if let data = Data(base64Encoded: configuration.cloudflareToken),
+                  let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let rawID = fields["t"] as? String, let id = UUID(uuidString: rawID) {
+            // cloudflared encodes the tunnel UUID under "t" in dashboard tokens.
+            identifier = id.uuidString.lowercased()
+        } else {
+            identifier = SHA256.hash(data: Data(configuration.cloudflareToken.utf8)).description
+        }
+        let lock = ProfileLock(profile: "cloudflare-tunnel:\(identifier)", item: "Cloudflare tunnel")
+        try lock.acquire()
+        cloudflareTunnelLock = lock
+
         let sensitiveValues = [
             isNamedTunnel ? "" : configuration.cloudflareToken, configuration.cloudflarePathSecret,
         ].filter { !$0.isEmpty }
         var environment = CloudflareCLI.environment()
         var arguments = ["tunnel", "--no-autoupdate"]
-        if isNamedTunnel {
+        if let credentials {
             // CLI-created (locally-managed) tunnel: ingress lives in a config file, credentials in ~/.cloudflared.
-            let credentials = try CloudflareCLI.credentialsPath(tunnel: configuration.cloudflareToken, shouldCancel: { [weak self] in self?.isStopRequested ?? true })
             let configPath = try writeCloudflaredConfig(configuration)
             arguments += ["--config", configPath, "run", "--credentials-file", credentials, configuration.cloudflareToken]
         } else if CloudflareCLI.supportsTokenFile(cloudflared, shouldCancel: { [weak self] in self?.isStopRequested ?? true }) {
@@ -384,7 +400,7 @@ final class LocalMCPRuntime {
             },
             onExit: { [weak self] exitCode in
                 self?.queue.async {
-                    self?.tunnelDidExit(exitCode: exitCode)
+                    self?.tunnelDidExit(attempt: attempt, exitCode: exitCode)
                 }
             }
         )
@@ -472,13 +488,9 @@ final class LocalMCPRuntime {
         return String(line.prefix(300))
     }
 
-    private func tunnelDidExit(exitCode: Int32) {
-        tunnelProcess = nil
-        removeCloudflaredTokenFile()
-        server?.stop()
-        server = nil
-        profileLock?.release()
-        profileLock = nil
+    private func tunnelDidExit(attempt: UUID, exitCode: Int32) {
+        guard tunnelAttempt == attempt else { return }
+        clearConnection()
 
         if isStopRequested {
             setStopRequested(false)
@@ -498,15 +510,24 @@ final class LocalMCPRuntime {
     }
 
     private func finishStop() {
+        clearConnection()
+        setStopRequested(false)
+        setState(.stopped)
+        emitLog("Tunnel stopped.\n")
+    }
+
+    private func clearConnection() {
+        tunnelAttempt = UUID()
         removeCloudflaredTokenFile()
         server?.stop()
         server = nil
         tunnelProcess = nil
+        cloudflareTunnelLock?.release()
+        cloudflareTunnelLock = nil
+        endpointLock?.release()
+        endpointLock = nil
         profileLock?.release()
         profileLock = nil
-        setStopRequested(false)
-        setState(.stopped)
-        emitLog("Tunnel stopped.\n")
     }
 
     private var isStopRequested: Bool {
@@ -576,11 +597,11 @@ final class LocalMCPRuntime {
                 userInfo: [NSLocalizedDescriptionKey: "Profile must start with a letter or number and contain only letters, numbers, '.', '_' or '-' (maximum 128 characters)."]
             )
         }
-        guard configuration.port > 0 else {
+        guard configuration.provider == .openAI || configuration.port > 0 else {
             throw NSError(
                 domain: "FileMCP",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "MCP port must be between 1 and 65535."]
+                userInfo: [NSLocalizedDescriptionKey: "Cloudflare requires a fixed MCP port between 1 and 65535."]
             )
         }
         guard let healthAddress = Self.normalizedHealthAddress(configuration.healthAddress) else {

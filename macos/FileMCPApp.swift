@@ -59,6 +59,98 @@ private enum ConfigKey {
     ]
 }
 
+private struct FileMCPProject: Codable {
+    let id: UUID
+    var name: String
+    let usesLegacyConfiguration: Bool
+
+    var namespace: String? {
+        guard !usesLegacyConfiguration else { return nil }
+        let app = Bundle.main.bundleIdentifier ?? "com.localfilesmcp.app"
+        return "\(app).project.\(id.uuidString.lowercased())"
+    }
+
+    var defaultProfile: String { usesLegacyConfiguration ? "filemcp" : "filemcp-\(id.uuidString.lowercased())" }
+    var defaultPort: String { usesLegacyConfiguration ? "8008" : "0" }
+}
+
+private struct ProjectPreferences {
+    let namespace: String?
+    let defaults: UserDefaults
+
+    init(namespace: String?, defaults: UserDefaults = .standard) {
+        self.namespace = namespace
+        self.defaults = defaults
+    }
+
+    private func value(for key: String) -> Any? {
+        if let namespace { return defaults.persistentDomain(forName: namespace)?[key] }
+        return defaults.object(forKey: key)
+    }
+
+    func string(forKey key: String) -> String? {
+        let value = value(for: key)
+        return value as? String ?? (value as? NSNumber)?.stringValue
+    }
+
+    func bool(forKey key: String) -> Bool {
+        if namespace == nil { return defaults.bool(forKey: key) }
+        return (value(for: key) as? NSNumber)?.boolValue ?? false
+    }
+
+    func save(_ values: [String: Any]) {
+        if let namespace {
+            var settings = defaults.persistentDomain(forName: namespace) ?? [:]
+            settings.merge(values) { _, current in current }
+            defaults.setPersistentDomain(settings, forName: namespace)
+        } else {
+            for (key, value) in values { defaults.set(value, forKey: key) }
+        }
+    }
+
+    func reset() {
+        if let namespace { defaults.removePersistentDomain(forName: namespace) }
+        else { ConfigKey.all.forEach { defaults.removeObject(forKey: $0) } }
+    }
+}
+
+private final class ProjectCatalog {
+    private let defaults: UserDefaults
+    private let key = "fileMCPProjects"
+    private(set) var projects: [FileMCPProject]
+    let loadError: Error?
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let first = FileMCPProject(id: UUID(), name: "Default project", usesLegacyConfiguration: true)
+        if let stored = defaults.object(forKey: key) {
+            do {
+                guard let data = stored as? Data else { throw CocoaError(.fileReadCorruptFile) }
+                let saved = try JSONDecoder().decode([FileMCPProject].self, from: data)
+                guard !saved.isEmpty, Set(saved.map(\.id)).count == saved.count,
+                      saved.filter(\.usesLegacyConfiguration).count <= 1 else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                projects = saved
+                loadError = nil
+            } catch {
+                projects = [first]
+                loadError = error
+            }
+        } else {
+            projects = [first]
+            loadError = nil
+            if let data = try? JSONEncoder().encode(projects) { defaults.set(data, forKey: key) }
+        }
+    }
+
+    func save(_ updated: [FileMCPProject]) throws {
+        if let loadError { throw loadError }
+        defaults.set(try JSONEncoder().encode(updated), forKey: key)
+        projects = updated
+    }
+}
+
 /// Set on the main thread, read from the background thread running a cancellable command.
 private final class CancellationFlag {
     private let lock = NSLock()
@@ -159,11 +251,17 @@ private final class LoadingButton: NSButton {
 }
 
 private final class RuntimeStorage {
-    private let keychainService = Bundle.main.bundleIdentifier ?? "com.localfilesmcp.app"
+    private let keychainService: String
+    private let usesLegacyConfiguration: Bool
     private let apiKeyAccount = "runtime-api-key"
     private let cloudflareTokenAccount = "cloudflare-tunnel-token"
     private let cloudflareSecretAccount = "cloudflare-path-secret"
     private let cloudflarePairingAccount = "cloudflare-pairing-secret"
+
+    init(namespace: String? = nil) {
+        keychainService = namespace ?? Bundle.main.bundleIdentifier ?? "com.localfilesmcp.app"
+        usesLegacyConfiguration = namespace == nil
+    }
 
     var hasSavedAPIKey: Bool {
         if let value = try? readSecret(apiKeyAccount), !value.isEmpty {
@@ -185,12 +283,12 @@ private final class RuntimeStorage {
 
     func saveAPIKey(_ value: String) throws {
         try saveSecret(value, account: apiKeyAccount, label: "the API key")
-        UserDefaults.standard.removeObject(forKey: ConfigKey.apiKey)
+        if usesLegacyConfiguration { UserDefaults.standard.removeObject(forKey: ConfigKey.apiKey) }
     }
 
     func deleteAPIKey() throws {
         try deleteSecret(apiKeyAccount, label: "the API key")
-        UserDefaults.standard.removeObject(forKey: ConfigKey.apiKey)
+        if usesLegacyConfiguration { UserDefaults.standard.removeObject(forKey: ConfigKey.apiKey) }
     }
 
     func readCloudflareToken() throws -> String {
@@ -259,7 +357,7 @@ private final class RuntimeStorage {
     }
 
     private var legacyAPIKey: String? {
-        guard let value = UserDefaults.standard.string(forKey: ConfigKey.apiKey), !value.isEmpty else {
+        guard usesLegacyConfiguration, let value = UserDefaults.standard.string(forKey: ConfigKey.apiKey), !value.isEmpty else {
             return nil
         }
         return value
@@ -342,8 +440,13 @@ private final class RuntimeStorage {
 }
 
 private final class MainViewController: NSViewController, NSTabViewDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
-    private let storage = RuntimeStorage()
+    private let project: FileMCPProject?
+    private let preferences: ProjectPreferences
+    private let storage: RuntimeStorage
+    private weak var appDelegate: AppDelegate?
     private let runtime = LocalMCPRuntime()
+    private let projectPicker = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let removeProjectButton = NSButton(title: "Remove…", target: nil, action: nil)
     private let logBuffer = NSMutableString()
     private var logFlushScheduled = false
     private let maxLogCharacters = 500_000
@@ -411,7 +514,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     private let saveSettingsButton = LoadingButton(title: "Save workspace", target: nil, action: nil)
     private let startButton = NSButton(title: "Connect", target: nil, action: nil)
     private let deleteKeyButton = NSButton(title: "Delete API key", target: nil, action: nil)
-    private let resetButton = NSButton(title: "Reset all settings…", target: nil, action: nil)
+    private let resetButton = NSButton(title: "Reset project…", target: nil, action: nil)
     private let advancedToggleButton = NSButton(title: "Advanced options", target: nil, action: nil)
     private let advancedSettingsGroup = NSStackView()
     private let apiKeyStatusLabel = NSTextField(labelWithString: "")
@@ -437,6 +540,16 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     private let cloudflareManagementToggle = NSButton(title: "Manage Cloudflare & compatibility", target: nil, action: nil)
     private var connectionContent: NSStackView?
     private var connectionScrollView: NSScrollView?
+
+    init(project: FileMCPProject? = nil, appDelegate: AppDelegate? = nil) {
+        self.project = project
+        self.appDelegate = appDelegate
+        preferences = ProjectPreferences(namespace: project?.namespace)
+        storage = RuntimeStorage(namespace: project?.namespace)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { return nil }
 
     override func loadView() {
         view = NSView()
@@ -537,6 +650,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         profileField.toolTip = "Starts with a letter or number; use only letters, numbers, '.', '_' or '-' (maximum 128 characters)."
         configure(portField, placeholder: "8008")
         portField.delegate = self
+        portField.toolTip = "Use 0 for an automatic OpenAI loopback port. Cloudflare requires a fixed port."
         configure(directoryField, placeholder: "Choose a shared directory")
         configure(healthAddressField, placeholder: "127.0.0.1:0")
         healthAddressField.toolTip = "Loopback-only tunnel-client health/admin listener. Use port 0 for an ephemeral port."
@@ -609,7 +723,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         resetButton.bezelStyle = .rounded
         resetButton.controlSize = .small
         resetButton.contentTintColor = .systemRed
-        resetButton.toolTip = "Delete saved settings, API key, Cloudflare token and URL secret, and generated tunnel profiles"
+        resetButton.toolTip = "Reset the selected project's settings and credentials"
 
         advancedToggleButton.target = self
         advancedToggleButton.action = #selector(toggleAdvancedSettings)
@@ -854,7 +968,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         directoryField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         directoryField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        enableCommandsCheckbox.toolTip = "Allow FileMCP to run shell/CLI commands with the current macOS user's permissions."
+        enableCommandsCheckbox.toolTip = "Run commands with your macOS user's permissions. Reconnect FileMCP and refresh its tools in ChatGPT after changing this setting."
         let commandWarning = NSTextField(wrappingLabelWithString: "Allows ChatGPT to run shell/CLI commands with the current macOS user's permissions. Enable only for workspaces you trust.")
         commandWarning.font = .systemFont(ofSize: 12)
         commandWarning.textColor = .secondaryLabelColor
@@ -1074,13 +1188,38 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         view.addSubview(navigation)
         view.addSubview(tabs)
         view.addSubview(footer)
+        let navigationTop: NSLayoutYAxisAnchor
+        if project != nil {
+            let label = NSTextField(labelWithString: "Project")
+            projectPicker.setAccessibilityLabel("Project")
+            projectPicker.target = self
+            projectPicker.action = #selector(selectProject)
+            projectPicker.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            projectPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let add = NSButton(title: "Add project", target: self, action: #selector(addProject))
+            let rename = NSButton(title: "Rename…", target: self, action: #selector(renameProject))
+            removeProjectButton.target = self
+            removeProjectButton.action = #selector(removeProject)
+            let row = NSStackView(views: [label, projectPicker, add, rename, removeProjectButton])
+            row.alignment = .centerY
+            row.spacing = 8
+            row.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(row)
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+                row.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 10),
+                row.heightAnchor.constraint(equalToConstant: 28),
+            ])
+            navigationTop = row.bottomAnchor
+        } else { navigationTop = header.bottomAnchor }
         NSLayoutConstraint.activate([
             tabs.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             tabs.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
             header.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             header.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             header.topAnchor.constraint(equalTo: view.topAnchor, constant: 14),
-            navigation.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            navigation.topAnchor.constraint(equalTo: navigationTop, constant: 12),
             navigation.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
             navigation.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             navigation.heightAnchor.constraint(equalToConstant: 30),
@@ -1242,6 +1381,33 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         tabs.selectTabViewItem(at: navigation.selectedSegment)
     }
 
+    @objc private func selectProject() { appDelegate?.selectProject(at: projectPicker.indexOfSelectedItem) }
+    @objc private func addProject() { appDelegate?.addProject() }
+    @objc private func renameProject() { appDelegate?.renameProject() }
+    @objc private func removeProject() { appDelegate?.removeProject() }
+
+    func updateProjectPicker(titles: [String], selectedIndex: Int) {
+        if projectPicker.numberOfItems != titles.count {
+            projectPicker.removeAllItems()
+            // Add distinct items before applying the project names, which can repeat.
+            projectPicker.addItems(withTitles: titles.indices.map { String($0) })
+        }
+        for (index, title) in titles.enumerated() { projectPicker.item(at: index)?.title = title }
+        if projectPicker.indexOfSelectedItem != selectedIndex { projectPicker.selectItem(at: selectedIndex) }
+        removeProjectButton.isEnabled = titles.count > 1 && canRemoveProject
+    }
+
+    var projectStatus: String { connectionStatusLabel.stringValue }
+    var canRemoveProject: Bool { isRuntimeIdle && !cloudflareBusy }
+
+    func removeProjectSettings() throws {
+        // Keep the migrated credential and preferences available to older builds.
+        if project?.usesLegacyConfiguration == false {
+            try storage.deleteAllSecrets()
+            preferences.reset()
+        }
+    }
+
     @objc private func openWorkspace() { tabs.selectTabViewItem(withIdentifier: "settings") }
     @objc private func openConnection() { tabs.selectTabViewItem(withIdentifier: "config") }
 
@@ -1267,7 +1433,9 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
 
     override func viewDidAppear() {
         super.viewDidAppear()
-        view.window?.appearance = view.appearance
+        if loadsSavedConfiguration, let appearance = UserDefaults.standard.string(forKey: Self.appearanceKey) {
+            applyAppearance(appearance == "dark")
+        } else { view.window?.appearance = view.appearance }
     }
 
     private func refreshAppearanceColors() {
@@ -1281,7 +1449,8 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     private func updateOverviewConnection() {
         overviewProviderLabel.stringValue = selectedProvider == .cloudflare ? "Cloudflare Tunnel" : "OpenAI Secure MCP Tunnel"
         let port = portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        overviewLocalLabel.stringValue = "Local MCP server · port \(port.isEmpty ? "8008" : port)"
+        overviewLocalLabel.stringValue = port == "0" ? "Local MCP server · automatic port"
+            : "Local MCP server · port \(port.isEmpty ? "8008" : port)"
     }
 
     private func configure(_ field: NSTextField, placeholder: String) {
@@ -1296,7 +1465,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     }
 
     private func loadConfiguration() {
-        let defaults = UserDefaults.standard
+        let defaults = preferences
         tunnelIDField.stringValue = defaults.string(forKey: ConfigKey.tunnelID) ?? ""
         apiKeyField.stringValue = ""
         updateAPIKeyPlaceholder()
@@ -1316,9 +1485,10 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
             ?? (!savedTunnel.isEmpty && !savedTunnelIsName)
         providerPopup.selectItem(at: savedProvider == .openAI ? 0 : (usesToken ? 2 : 1))
         applyProviderSelection()
-        profileField.stringValue = defaults.string(forKey: ConfigKey.profile) ?? "filemcp"
-        portField.stringValue = defaults.string(forKey: ConfigKey.port) ?? "8008"
-        directoryField.stringValue = defaults.string(forKey: ConfigKey.allowedDirectory) ?? defaultDirectory()
+        profileField.stringValue = defaults.string(forKey: ConfigKey.profile) ?? project?.defaultProfile ?? "filemcp"
+        portField.stringValue = defaults.string(forKey: ConfigKey.port) ?? project?.defaultPort ?? "8008"
+        directoryField.stringValue = defaults.string(forKey: ConfigKey.allowedDirectory)
+            ?? (project?.usesLegacyConfiguration == false ? "" : defaultDirectory())
         healthAddressField.stringValue = defaults.string(forKey: ConfigKey.healthAddress) ?? "127.0.0.1:0"
         gitUserNameField.stringValue = defaults.string(forKey: ConfigKey.gitUserName) ?? ""
         gitUserEmailField.stringValue = defaults.string(forKey: ConfigKey.gitUserEmail) ?? ""
@@ -1761,7 +1931,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
 
     /// With Cloudflare the MCP URL is public, so shell access is one leaked URL away from remote code execution.
     private func confirmPublicShellCommands() -> Bool {
-        let defaults = UserDefaults.standard
+        let defaults = preferences
         guard selectedProvider == .cloudflare,
               enableCommandsCheckbox.state == .on,
               !defaults.bool(forKey: ConfigKey.publicShellCommandsAcknowledged) else {
@@ -1777,7 +1947,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         alert.suppressionButton?.title = "Don’t ask again"
         guard alert.runModal() == .alertFirstButtonReturn else { return false }
         if alert.suppressionButton?.state == .on {
-            defaults.set(true, forKey: ConfigKey.publicShellCommandsAcknowledged)
+            defaults.save([ConfigKey.publicShellCommandsAcknowledged: true])
         }
         return true
     }
@@ -1787,13 +1957,12 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
             .appendingPathComponent("Documents/FileMCP", isDirectory: true).path
     }
 
-    private func saveConnectionConfiguration() {
-        let defaults = UserDefaults.standard
-        defaults.set(tunnelIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConfigKey.tunnelID)
-        defaults.set(selectedProvider.rawValue, forKey: ConfigKey.provider)
-        defaults.set(normalizedCloudflareHostname(), forKey: ConfigKey.cloudflareHostname)
-        defaults.set(allowCloudflareURLSecretCheckbox.state == .on, forKey: ConfigKey.allowCloudflareURLSecret)
-        defaults.set(usesCloudflareToken ? "token" : "name", forKey: ConfigKey.cloudflareTunnelSource)
+    private var connectionPreferences: [String: Any] {
+        [ConfigKey.tunnelID: tunnelIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.provider: selectedProvider.rawValue,
+         ConfigKey.cloudflareHostname: normalizedCloudflareHostname(),
+         ConfigKey.allowCloudflareURLSecret: allowCloudflareURLSecretCheckbox.state == .on,
+         ConfigKey.cloudflareTunnelSource: usesCloudflareToken ? "token" : "name"]
     }
 
     private func persistTypedSecrets() throws {
@@ -1815,22 +1984,25 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         updateCloudflareCredentialStatus()
     }
 
-    private func saveSettingsConfiguration() {
-        let defaults = UserDefaults.standard
-        defaults.set(profileField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConfigKey.profile)
-        defaults.set(portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConfigKey.port)
-        defaults.set(directoryField.stringValue, forKey: ConfigKey.allowedDirectory)
-        defaults.set(healthAddressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConfigKey.healthAddress)
-        defaults.set(gitUserNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConfigKey.gitUserName)
-        defaults.set(gitUserEmailField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), forKey: ConfigKey.gitUserEmail)
-        defaults.set(enableCommandsCheckbox.state == .on, forKey: ConfigKey.enableCommands)
-        defaults.set(enableGitPushCheckbox.state == .on, forKey: ConfigKey.enableGitPush)
-        defaults.set(enableCodexHistoryCheckbox.state == .on, forKey: ConfigKey.enableCodexHistory)
+    private var workspacePreferences: [String: Any] {
+        [ConfigKey.profile: profileField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.port: portField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.allowedDirectory: directoryField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.healthAddress: healthAddressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.gitUserName: gitUserNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.gitUserEmail: gitUserEmailField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+         ConfigKey.enableCommands: enableCommandsCheckbox.state == .on,
+         ConfigKey.enableGitPush: enableGitPushCheckbox.state == .on,
+         ConfigKey.enableCodexHistory: enableCodexHistoryCheckbox.state == .on]
     }
 
-    private func saveAllConfiguration() {
-        saveConnectionConfiguration()
-        saveSettingsConfiguration()
+    private func validateProjectAssignment(_ updates: [String: Any]) -> Bool {
+        guard let project, let appDelegate else { return true }
+        if let error = appDelegate.projectAssignmentError(project: project, updates: updates, preferences: preferences) {
+            showError(error)
+            return false
+        }
+        return true
     }
 
     @objc private func chooseDirectory() {
@@ -1861,10 +2033,11 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
             return
         }
         guard validateConnectionConfiguration(requireAPIKey: true),
-              validateSettingsConfiguration(),
-              confirmPublicShellCommands() else {
+              validateSettingsConfiguration() else {
             return
         }
+        let updates = connectionPreferences.merging(workspacePreferences) { _, current in current }
+        guard validateProjectAssignment(updates), confirmPublicShellCommands() else { return }
 
         do {
             try persistTypedSecrets()
@@ -1872,7 +2045,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
             let apiKey = provider == .openAI ? try storage.readAPIKey() : ""
             let cloudflareToken = provider == .cloudflare ? try storage.readCloudflareToken() : ""
             let cloudflareSecret = provider == .cloudflare ? try connectionSecret() : ""
-            saveAllConfiguration()
+            preferences.save(updates)
             updateWorkspaceSummary()
             showFeedback("")
             updateMCPURLDisplay()
@@ -1913,14 +2086,15 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     }
 
     @objc private func saveConnectionOnly() {
-        guard validateConnectionConfiguration(requireAPIKey: true) else {
+        let updates = connectionPreferences
+        guard validateConnectionConfiguration(requireAPIKey: true), validateProjectAssignment(updates) else {
             return
         }
 
         saveConnectionButton.setLoading(true)
         do {
             try persistTypedSecrets()
-            saveConnectionConfiguration()
+            preferences.save(updates)
             updateMCPURLDisplay()
             appendLog("Connection settings saved.\n")
             if runtime.state != .stopped {
@@ -1934,12 +2108,13 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     }
 
     @objc private func saveSettingsOnly() {
-        guard validateSettingsConfiguration() else {
+        let updates = workspacePreferences
+        guard validateSettingsConfiguration(), validateProjectAssignment(updates) else {
             return
         }
 
         saveSettingsButton.setLoading(true)
-        saveSettingsConfiguration()
+        preferences.save(updates)
         appendLog("Settings saved.\n")
         if runtime.state != .stopped {
             appendLog("Changes will take effect the next time the tunnel starts.\n")
@@ -2031,10 +2206,11 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
             showError("Profile must start with a letter or number and contain only letters, numbers, '.', '_' or '-' (maximum 128 characters).")
             return false
         }
-        guard let portNumber = UInt16(port), portNumber > 0 else {
+        guard let portNumber = UInt16(port), selectedProvider == .openAI || portNumber > 0 else {
             tabs.selectTabViewItem(withIdentifier: "settings")
             setAdvancedSettingsExpanded(true)
-            showError("MCP port must be between 1 and 65535.")
+            showError(selectedProvider == .openAI ? "Enter a port from 1 to 65535, or 0 for automatic assignment."
+                      : "Cloudflare requires a fixed MCP port between 1 and 65535.")
             return false
         }
         let healthAddress = healthAddressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2081,8 +2257,8 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Reset all FileMCP settings?"
-        alert.informativeText = "This deletes saved settings, API keys, Cloudflare credentials, login codes and OAuth sessions from Keychain, and generated tunnel profiles. Existing clients must reconnect. Your Cloudflare tunnel itself is not touched."
+        alert.messageText = "Reset this project?"
+        alert.informativeText = "This clears this project's settings, credentials, login codes and OAuth sessions. You can configure the project again with an existing tunnel."
         alert.addButton(withTitle: "Reset")
         alert.addButton(withTitle: "Cancel")
         alert.buttons.first?.hasDestructiveAction = true
@@ -2092,14 +2268,9 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
             try storage.deleteAllSecrets()
             cachedPathSecret = nil
             cachedPairingSecret = nil
-            let defaults = UserDefaults.standard
-            ConfigKey.all.forEach { defaults.removeObject(forKey: $0) }
-            if let profiles = LocalMCPRuntime.defaultTunnelProfilesDirectory(),
-               FileManager.default.fileExists(atPath: profiles.path) {
-                try FileManager.default.removeItem(at: profiles)
-            }
+            preferences.reset()
             loadConfiguration()
-            appendLog("All settings were reset.\n")
+            appendLog("Project settings were reset.\n")
         } catch {
             showError(error.localizedDescription)
         }
@@ -2137,26 +2308,25 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
     }
 
     private var desiredContentHeight: CGFloat {
+        let projectRowHeight: CGFloat = project == nil ? 0 : 38
         switch tabs.selectedTabViewItem?.identifier as? String {
         case "overview":
-            return 600
+            return 600 + projectRowHeight
         case "config":
             let minimum: CGFloat = !configurationIsEditable ? (selectedProvider == .cloudflare ? 500 : 360)
                 : (selectedProvider == .openAI ? Layout.openAIConnectionWindowHeight : 640)
-            guard let content = connectionContent else { return minimum }
+            guard let content = connectionContent else { return minimum + projectRowHeight }
             let contentHeight = ceil(content.fittingSize.height) + 24
             // Measure the space outside the viewport, including the header, tab strip,
             // feedback and fixed footer. Before attachment, reserve that same chrome.
             let viewportHeight = connectionScrollView?.contentView.bounds.height ?? 0
             let chrome = viewportHeight > 0 && view.bounds.height > viewportHeight
-                ? view.bounds.height - viewportHeight : 244
-            return max(minimum, ceil(contentHeight + chrome))
+                ? view.bounds.height - viewportHeight : 244 + projectRowHeight
+            return max(minimum + projectRowHeight, ceil(contentHeight + chrome))
         case "settings":
-            return advancedSettingsGroup.isHidden
-                ? Layout.collapsedWindowHeight
-                : Layout.expandedWindowHeight
+            return (advancedSettingsGroup.isHidden ? Layout.collapsedWindowHeight : Layout.expandedWindowHeight) + projectRowHeight
         default:
-            return 600
+            return 600 + projectRowHeight
         }
     }
 
@@ -2196,6 +2366,7 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
         runtime.onStateChange = { [weak self] state in
             self?.updateRunButton(state: state)
             self?.updateCloudflareActionStates()
+            self?.appDelegate?.refreshProjectPicker()
             if case let .failed(message) = state {
                 self?.showFeedback(message, isError: true)
             }
@@ -2415,28 +2586,139 @@ private final class MainViewController: NSViewController, NSTabViewDelegate, NST
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow?
     private var controller: MainViewController?
+    private let catalog = ProjectCatalog()
+    private var controllers: [UUID: MainViewController] = [:]
+    private var selectedProjectID: UUID?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let controller = MainViewController()
-        self.controller = controller
-
-        _ = controller.view
-        let initialHeight = controller.preferredContentHeight
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: Layout.windowWidth, height: initialHeight),
+            contentRect: NSRect(x: 0, y: 0, width: Layout.windowWidth, height: Layout.collapsedWindowHeight),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = appName
-        window.contentViewController = controller
-        window.setContentSize(NSSize(width: Layout.windowWidth, height: initialHeight))
         window.isReleasedWhenClosed = false
-        window.center()
         self.window = window
-
+        selectProject(at: 0)
+        window.center()
         configureMainMenu()
         showMainWindow()
+        if let error = catalog.loadError { showProjectError(error) }
+    }
+
+    fileprivate func selectProject(at index: Int) {
+        guard catalog.projects.indices.contains(index), let window else { return }
+        let project = catalog.projects[index]
+        let selected = controllers[project.id] ?? MainViewController(project: project, appDelegate: self)
+        controllers[project.id] = selected
+        selectedProjectID = project.id
+        controller = selected
+        _ = selected.view
+        window.contentViewController = selected
+        window.setContentSize(NSSize(width: Layout.windowWidth, height: selected.preferredContentHeight))
+        refreshProjectPicker()
+    }
+
+    fileprivate func refreshProjectPicker() {
+        guard let index = catalog.projects.firstIndex(where: { $0.id == selectedProjectID }) else { return }
+        let titles = catalog.projects.map { project in
+            "\(project.name) · \(controllers[project.id]?.projectStatus ?? "Disconnected")"
+        }
+        controller?.updateProjectPicker(titles: titles, selectedIndex: index)
+    }
+
+    fileprivate func addProject() {
+        if let error = catalog.loadError { showProjectError(error); return }
+        var number = 1
+        while catalog.projects.contains(where: { $0.name == "Project \(number)" }) { number += 1 }
+        guard let name = promptForName(title: "Add project", name: "Project \(number)", button: "Add") else { return }
+        do {
+            let project = FileMCPProject(id: UUID(), name: name, usesLegacyConfiguration: false)
+            try catalog.save(catalog.projects + [project])
+            selectProject(at: catalog.projects.count - 1)
+            controller?.showSettingsTab()
+        } catch { showProjectError(error) }
+    }
+
+    fileprivate func renameProject() {
+        guard let index = catalog.projects.firstIndex(where: { $0.id == selectedProjectID }),
+              let name = promptForName(title: "Rename project", name: catalog.projects[index].name, button: "Save") else { return }
+        do {
+            var updated = catalog.projects
+            updated[index].name = name
+            try catalog.save(updated)
+            refreshProjectPicker()
+        } catch { showProjectError(error) }
+    }
+
+    fileprivate func removeProject() {
+        guard catalog.projects.count > 1, let controller, controller.canRemoveProject,
+              let index = catalog.projects.firstIndex(where: { $0.id == selectedProjectID }) else { return }
+        if let error = catalog.loadError { showProjectError(error); return }
+        let project = catalog.projects[index]
+        let alert = NSAlert()
+        alert.messageText = "Remove the project \(project.name) from FileMCP?"
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do {
+            try controller.removeProjectSettings()
+            try catalog.save(catalog.projects.filter { $0.id != project.id })
+            controllers.removeValue(forKey: project.id)
+            selectProject(at: min(index, catalog.projects.count - 1))
+        } catch { showProjectError(error) }
+    }
+
+    fileprivate func projectAssignmentError(project: FileMCPProject, updates: [String: Any], preferences: ProjectPreferences) -> String? {
+        func value(_ key: String) -> String? { updates[key] as? String ?? preferences.string(forKey: key) }
+        let provider = value(ConfigKey.provider) ?? TunnelProvider.openAI.rawValue
+        let tunnel = value(ConfigKey.tunnelID) ?? ""
+        let hostname = value(ConfigKey.cloudflareHostname)?.lowercased() ?? ""
+        let profile = value(ConfigKey.profile) ?? project.defaultProfile
+        let port = UInt16(value(ConfigKey.port) ?? project.defaultPort)
+        let health = LocalMCPRuntime.normalizedHealthAddress(value(ConfigKey.healthAddress) ?? "")
+        for other in catalog.projects where other.id != project.id {
+            let settings = ProjectPreferences(namespace: other.namespace)
+            let otherProvider = settings.string(forKey: ConfigKey.provider) ?? TunnelProvider.openAI.rawValue
+            if provider == otherProvider {
+                if provider == TunnelProvider.openAI.rawValue, !tunnel.isEmpty, tunnel == settings.string(forKey: ConfigKey.tunnelID) {
+                    return "The tunnel is already assigned to \(other.name)."
+                }
+                if provider == TunnelProvider.cloudflare.rawValue, !hostname.isEmpty, hostname == settings.string(forKey: ConfigKey.cloudflareHostname)?.lowercased() {
+                    return "The Cloudflare hostname is already assigned to \(other.name)."
+                }
+            }
+            let otherProfile = settings.string(forKey: ConfigKey.profile) ?? other.defaultProfile
+            if profile.caseInsensitiveCompare(otherProfile) == .orderedSame { return "The tunnel profile is already assigned to \(other.name)." }
+            if let port, port > 0, port == UInt16(settings.string(forKey: ConfigKey.port) ?? other.defaultPort) {
+                return "MCP port \(port) is already assigned to \(other.name)."
+            }
+            if let health, !health.hasSuffix(":0"), health == LocalMCPRuntime.normalizedHealthAddress(settings.string(forKey: ConfigKey.healthAddress) ?? "") {
+                return "The health listener is already assigned to \(other.name)."
+            }
+        }
+        return nil
+    }
+
+    private func promptForName(title: String, name: String, button: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = title
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 270, height: 24))
+        field.stringValue = name
+        field.setAccessibilityLabel("Project name")
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func showProjectError(_ error: Error) {
+        let alert = NSAlert(error: error)
+        alert.runModal()
     }
 
     @objc private func showMainWindow() {
@@ -2541,6 +2823,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        controller?.shutdownForTermination()
+        for project in controllers.values { project.shutdownForTermination() }
     }
 }

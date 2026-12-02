@@ -153,7 +153,7 @@ Section: utils
 Priority: optional
 Homepage: $HOMEPAGE
 Description: $SUMMARY
- FileMCP gives ChatGPT controlled access to one local workspace through the
+ FileMCP gives ChatGPT controlled access to local projects through the
  Model Context Protocol. It can read and modify files, run Git operations and,
  only when explicitly enabled, run shell commands.
  .
@@ -233,7 +233,7 @@ Recommends:     /usr/bin/setpriv
 Recommends:     /usr/bin/systemd-inhibit
 
 %description
-FileMCP gives ChatGPT controlled access to one local workspace through the
+FileMCP gives ChatGPT controlled access to local projects through the
 Model Context Protocol. It can read and modify files, run Git operations and,
 only when explicitly enabled, run shell commands.
 

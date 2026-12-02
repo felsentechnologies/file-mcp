@@ -5,30 +5,25 @@ using System.Windows;
 using System.Windows.Input;
 using FileMCP.Core;
 using Microsoft.Win32;
+using ComboBoxItem = System.Windows.Controls.ComboBoxItem;
 using Forms = System.Windows.Forms;
 
 namespace FileMCP.App;
 
 public partial class MainWindow : Window
 {
-    private readonly SettingsStore _settingsStore = new();
-    private readonly WindowsCredentialStore _credentialStore = new();
-    private readonly LocalMcpRuntime _runtime = new();
+    private readonly FileMcpProjects _projects;
+    private readonly Dictionary<FileMcpProject, ComboBoxItem> _projectItems = [];
     private readonly Forms.NotifyIcon _trayIcon;
-    private FileMcpSettings _settings;
+    private FileMcpProject _selected = null!;
     private bool _quitting;
-    private string _logBuffer = "";
-    private const int MaxLogCharacters = 500_000;
 
     public MainWindow()
     {
         InitializeComponent();
-        _settings = LoadSettingsSafely();
-        ApplySettings(_settings);
-        UpdateApiKeyStatus();
-
-        _runtime.Log += text => Dispatcher.BeginInvoke(new Action(() => AppendLog(text)));
-        _runtime.StateChanged += state => Dispatcher.BeginInvoke(new Action(() => UpdateRuntimeState(state)));
+        _projects = LoadProjectsSafely();
+        foreach (var project in _projects.Projects) AddProjectItem(project);
+        ProjectPicker.SelectedIndex = 0;
         Closing += OnClosing;
         PreviewKeyDown += OnPreviewKeyDown;
 
@@ -45,17 +40,81 @@ public partial class MainWindow : Window
             Icon = LoadApplicationIcon(),
         };
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
-        UpdateRuntimeState(_runtime.State);
     }
 
-    private FileMcpSettings LoadSettingsSafely()
+    private FileMcpProjects LoadProjectsSafely()
     {
-        try { return _settingsStore.Load(); }
+        try { return new FileMcpProjects(new SettingsStore()); }
         catch (Exception ex)
         {
             System.Windows.MessageBox.Show(this, ex.Message, "FileMCP", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return new FileMcpSettings();
+            return new FileMcpProjects();
         }
+    }
+
+    private void AddProjectItem(FileMcpProject project)
+    {
+        var item = new ComboBoxItem { Content = project.DisplayName, Tag = project };
+        _projectItems.Add(project, item);
+        ProjectPicker.Items.Add(item);
+        project.Runtime.Log += text => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            project.AppendLog(text);
+            if (project == _selected) ShowProjectLog();
+        }));
+        project.Runtime.StateChanged += _ => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            item.Content = project.DisplayName;
+            if (project == _selected && !_quitting) UpdateRuntimeState(project.Runtime.State, showError: true);
+        }));
+    }
+
+    private void ProjectPicker_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (ProjectPicker.SelectedItem is not ComboBoxItem { Tag: FileMcpProject project }) return;
+        _selected = project;
+        ProjectNameBox.Text = project.Definition.Name;
+        ApiKeyBox.Password = "";
+        ApplySettings(project.Definition.Settings);
+        UpdateProjectDirectory();
+        UpdateApiKeyStatus();
+        UpdateRuntimeState(project.Runtime.State);
+        ShowProjectLog();
+    }
+
+    private void AddProject_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var project = _projects.Add();
+            AddProjectItem(project);
+            ProjectPicker.SelectedItem = _projectItems[project];
+            MainTabs.SelectedItem = SettingsTab;
+            ProjectNameBox.Focus();
+            ProjectNameBox.SelectAll();
+        }
+        catch (Exception ex) { ShowError(ex.Message); }
+    }
+
+    private async void RemoveProject_Click(object sender, RoutedEventArgs e)
+    {
+        var project = _selected;
+        var result = System.Windows.MessageBox.Show(this,
+            $"Remove the project {project.Definition.Name} from FileMCP?",
+            "Remove project", MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+        if (result != MessageBoxResult.OK) return;
+        try
+        {
+            var removal = _projects.RemoveAsync(project);
+            await removal;
+            var item = _projectItems[project];
+            _projectItems.Remove(project);
+            ProjectPicker.Items.Remove(item);
+            if (ProjectPicker.SelectedItem is null) ProjectPicker.SelectedIndex = 0;
+            UpdateRuntimeState(_selected.Runtime.State);
+            if (!project.Definition.UsesLegacyCredential) project.Credentials.DeleteApiKey();
+        }
+        catch (Exception ex) { ShowError(ex.Message); }
     }
 
     private void ApplySettings(FileMcpSettings settings)
@@ -72,17 +131,19 @@ public partial class MainWindow : Window
 
     private void UpdateApiKeyStatus()
     {
-        var saved = _credentialStore.HasSavedApiKey;
+        var saved = _selected.Credentials.HasSavedApiKey;
         ApiKeyStatusText.Text = saved ? "API key is saved in Windows Credential Manager" : "No API key is saved";
         DeleteApiKeyButton.IsEnabled = saved;
     }
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
     {
-        var status = _runtime.State.Status;
+        var project = _selected;
+        var runtime = project.Runtime;
+        var status = runtime.State.Status;
         if (status is LocalMcpRuntimeStatus.Running or LocalMcpRuntimeStatus.Starting)
         {
-            await _runtime.StopAsync();
+            await runtime.StopAsync();
             return;
         }
         if (status == LocalMcpRuntimeStatus.Stopping) return;
@@ -90,20 +151,18 @@ public partial class MainWindow : Window
 
         try
         {
+            var settings = ReadSettings() with { TunnelId = TunnelIdBox.Text.Trim() };
+            _projects.Validate(project, ProjectNameBox.Text.Trim(), settings);
             var typedKey = ApiKeyBox.Password.Trim();
             if (typedKey.Length > 0)
             {
-                _credentialStore.SaveApiKey(typedKey);
+                project.Credentials.SaveApiKey(typedKey);
                 ApiKeyBox.Password = "";
                 UpdateApiKeyStatus();
             }
-            var apiKey = _credentialStore.ReadApiKey();
-            SaveAllSettings();
-            var configuration = new LocalMcpConfiguration(
-                TunnelIdBox.Text.Trim(), apiKey, ProfileBox.Text.Trim(), checked((ushort)_settings.Port),
-                DirectoryBox.Text.Trim(), HealthAddressBox.Text.Trim(), GitNameBox.Text.Trim(), GitEmailBox.Text.Trim(),
-                EnableCommandsCheckBox.IsChecked == true);
-            await _runtime.StartAsync(configuration);
+            var apiKey = project.Credentials.ReadApiKey();
+            SaveProject(settings, ProjectNameBox.Text.Trim());
+            await project.StartAsync(apiKey);
         }
         catch (Exception ex) { ShowError(ex.Message); }
     }
@@ -113,17 +172,19 @@ public partial class MainWindow : Window
         if (!ValidateConnection(requireApiKey: true)) return;
         try
         {
+            var definition = _selected.Definition;
+            var settings = definition.Settings with { TunnelId = TunnelIdBox.Text.Trim() };
+            _projects.Validate(_selected, definition.Name, settings);
             var typedKey = ApiKeyBox.Password.Trim();
             if (typedKey.Length > 0)
             {
-                _credentialStore.SaveApiKey(typedKey);
+                _selected.Credentials.SaveApiKey(typedKey);
                 ApiKeyBox.Password = "";
             }
-            _settings.TunnelId = TunnelIdBox.Text.Trim();
-            _settingsStore.Save(_settings);
+            SaveProject(settings, definition.Name);
             UpdateApiKeyStatus();
             AppendLog("Connection settings saved.\n");
-            if (_runtime.State.Status != LocalMcpRuntimeStatus.Stopped) AppendLog("Changes will take effect the next time the tunnel starts.\n");
+            if (_selected.IsActive) AppendLog("Changes will take effect the next time the tunnel starts.\n");
         }
         catch (Exception ex) { ShowError(ex.Message); }
     }
@@ -133,10 +194,9 @@ public partial class MainWindow : Window
         if (!ValidateSettings()) return;
         try
         {
-            SaveSettingsFields();
-            _settingsStore.Save(_settings);
+            SaveProject(ReadSettings(), ProjectNameBox.Text.Trim());
             AppendLog("Settings saved.\n");
-            if (_runtime.State.Status != LocalMcpRuntimeStatus.Stopped) AppendLog("Changes will take effect the next time the tunnel starts.\n");
+            if (_selected.IsActive) AppendLog("Changes will take effect the next time the tunnel starts.\n");
         }
         catch (Exception ex) { ShowError(ex.Message); }
     }
@@ -145,7 +205,7 @@ public partial class MainWindow : Window
     {
         try
         {
-            _credentialStore.DeleteApiKey();
+            _selected.Credentials.DeleteApiKey();
             ApiKeyBox.Password = "";
             UpdateApiKeyStatus();
         }
@@ -170,60 +230,65 @@ public partial class MainWindow : Window
         var tunnelId = TunnelIdBox.Text.Trim();
         if (tunnelId.Length == 0) { MainTabs.SelectedItem = ConnectionTab; ShowError("Enter a Tunnel ID in the Connection tab."); return false; }
         if (!LocalMcpRuntime.IsValidTunnelId(tunnelId)) { MainTabs.SelectedItem = ConnectionTab; ShowError("Tunnel ID must match tunnel_<32 lowercase letters or digits>."); return false; }
-        if (requireApiKey && ApiKeyBox.Password.Trim().Length == 0 && !_credentialStore.HasSavedApiKey) { MainTabs.SelectedItem = ConnectionTab; ShowError("Enter a Runtime API key in the Connection tab."); return false; }
+        if (requireApiKey && ApiKeyBox.Password.Trim().Length == 0 && !_selected.Credentials.HasSavedApiKey) { MainTabs.SelectedItem = ConnectionTab; ShowError("Enter a Runtime API key in the Connection tab."); return false; }
         return true;
     }
 
     private bool ValidateSettings()
     {
+        if (ProjectNameBox.Text.Trim().Length == 0) { MainTabs.SelectedItem = SettingsTab; ShowError("Enter a project name."); return false; }
         if (DirectoryBox.Text.Trim().Length == 0) { MainTabs.SelectedItem = SettingsTab; ShowError("Choose a shared directory."); return false; }
         if (!LocalMcpRuntime.IsValidProfileName(ProfileBox.Text.Trim())) { MainTabs.SelectedItem = SettingsTab; AdvancedExpander.IsExpanded = true; ShowError("Profile must start with a letter or number and contain only letters, numbers, '.', '_' or '-' (maximum 128 characters)."); return false; }
-        if (!int.TryParse(PortBox.Text.Trim(), out var port) || port is < 1 or > 65535) { MainTabs.SelectedItem = SettingsTab; AdvancedExpander.IsExpanded = true; ShowError("MCP port must be between 1 and 65535."); return false; }
+        if (!ushort.TryParse(PortBox.Text.Trim(), out _)) { MainTabs.SelectedItem = SettingsTab; AdvancedExpander.IsExpanded = true; ShowError("Enter a port from 1 to 65535, or 0 for automatic assignment."); return false; }
         if (LocalMcpRuntime.NormalizeHealthAddress(HealthAddressBox.Text.Trim()) is null) { MainTabs.SelectedItem = SettingsTab; AdvancedExpander.IsExpanded = true; ShowError("Health listener must use localhost, 127.0.0.1, or [::1] with a port from 0 to 65535."); return false; }
         return true;
     }
 
-    private void SaveAllSettings()
+    private void SaveProject(FileMcpSettings settings, string name)
     {
-        _settings.TunnelId = TunnelIdBox.Text.Trim();
-        SaveSettingsFields();
-        _settingsStore.Save(_settings);
+        _projects.Save(_selected, name, settings);
+        _projectItems[_selected].Content = _selected.DisplayName;
+        UpdateProjectDirectory();
     }
 
-    private void SaveSettingsFields()
+    private FileMcpSettings ReadSettings() => _selected.Definition.Settings with
     {
-        _settings.Profile = ProfileBox.Text.Trim();
-        _settings.Port = int.Parse(PortBox.Text.Trim());
-        _settings.AllowedDirectory = DirectoryBox.Text.Trim();
-        _settings.HealthAddress = HealthAddressBox.Text.Trim();
-        _settings.GitUserName = GitNameBox.Text.Trim();
-        _settings.GitUserEmail = GitEmailBox.Text.Trim();
-        _settings.EnableCommands = EnableCommandsCheckBox.IsChecked == true;
-    }
+        Profile = ProfileBox.Text.Trim(), Port = ushort.Parse(PortBox.Text.Trim()), AllowedDirectory = DirectoryBox.Text.Trim(),
+        HealthAddress = HealthAddressBox.Text.Trim(), GitUserName = GitNameBox.Text.Trim(), GitUserEmail = GitEmailBox.Text.Trim(),
+        EnableCommands = EnableCommandsCheckBox.IsChecked == true,
+    };
 
-    private void UpdateRuntimeState(LocalMcpRuntimeState state)
+    private void UpdateProjectDirectory() => ProjectDirectoryText.Text = _selected.SharedDirectory is { Length: > 0 } directory
+        ? directory : "Choose a shared directory in Settings.";
+
+    private void UpdateRuntimeState(LocalMcpRuntimeState state, bool showError = false)
     {
+        RemoveProjectButton.IsEnabled = _projects.Projects.Count > 1 && !_selected.IsActive;
+        UpdateProjectDirectory();
         switch (state.Status)
         {
             case LocalMcpRuntimeStatus.Stopped:
             case LocalMcpRuntimeStatus.Failed:
                 ConnectButton.Content = "Connect"; ConnectButton.IsEnabled = true; break;
             case LocalMcpRuntimeStatus.Starting:
-                ConnectButton.Content = "Connecting…"; ConnectButton.IsEnabled = false; break;
+                ConnectButton.Content = "Cancel"; ConnectButton.IsEnabled = true; break;
             case LocalMcpRuntimeStatus.Running:
                 ConnectButton.Content = "Disconnect"; ConnectButton.IsEnabled = true; break;
             case LocalMcpRuntimeStatus.Stopping:
                 ConnectButton.Content = "Disconnecting…"; ConnectButton.IsEnabled = false; break;
         }
-        if (state.Status == LocalMcpRuntimeStatus.Failed && !string.IsNullOrEmpty(state.Error)) ShowError(state.Error);
+        if (showError && state.Status == LocalMcpRuntimeStatus.Failed && !string.IsNullOrEmpty(state.Error)) ShowError(state.Error);
     }
 
     private void AppendLog(string text)
     {
-        _logBuffer += text;
-        if (_logBuffer.Length > MaxLogCharacters)
-            _logBuffer = "[...older log truncated...]\n" + _logBuffer[^MaxLogCharacters..];
-        LogBox.Text = _logBuffer;
+        _selected.AppendLog(text);
+        ShowProjectLog();
+    }
+
+    private void ShowProjectLog()
+    {
+        LogBox.Text = _selected.LogText;
         LogBox.ScrollToEnd();
     }
 
@@ -258,7 +323,7 @@ public partial class MainWindow : Window
     {
         if (_quitting) return;
         _quitting = true;
-        try { _runtime.ShutdownAsync().GetAwaiter().GetResult(); } catch { }
+        try { _projects.ShutdownAsync().GetAwaiter().GetResult(); } catch { }
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
     }
@@ -267,12 +332,12 @@ public partial class MainWindow : Window
     {
         if (_quitting) return;
         _quitting = true;
-        try { await _runtime.ShutdownAsync(); }
+        IsEnabled = false;
+        try { await _projects.DisposeAsync(); }
         finally
         {
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
-            await _runtime.DisposeAsync();
             System.Windows.Application.Current.Shutdown();
         }
     }

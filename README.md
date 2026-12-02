@@ -15,7 +15,7 @@
   <a href="#development-and-verification">Development</a>
 </p>
 
-FileMCP is a native **macOS, Windows and Linux** desktop application that gives ChatGPT controlled access to a local workspace through MCP. It can read and modify files, run Git operations, and—only when explicitly enabled—run local shell commands.
+FileMCP is a native **macOS, Windows and Linux** desktop application that gives ChatGPT controlled access to local projects through MCP. Each connected project has its own tunnel, shared folder and tool permissions. FileMCP can read and modify files, run Git operations, and run local shell commands when enabled for the project.
 
 The MCP server stays bound to `127.0.0.1`. By default, FileMCP uses OpenAI [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) to connect supported OpenAI products without a public MCP endpoint. On macOS, you can alternatively use your own Cloudflare Tunnel with a public HTTPS hostname and OAuth. Both options establish an outbound tunnel rather than opening an inbound router port.
 
@@ -240,19 +240,31 @@ On macOS, **Overview** summarizes the selected folder, enabled permissions and c
 
 The macOS connection control is available on every tab. Disconnect before changing the provider, shared folder or permissions. **Activity** contains runtime logs, follow/clear controls and a copy action for troubleshooting. On Windows and Linux, connection controls are in **Connection**, and runtime output is in **Logs**. Settings saved during an active Windows or Linux session take effect the next time it starts.
 
-Closing the window keeps sharing active. Use **Disconnect** to stop sharing or **Quit FileMCP** to stop the app.
+Closing the window keeps sharing active. Use **Disconnect** to stop the selected project or **Quit FileMCP** to stop every connection.
+
+#### Connect multiple projects
+
+1. Choose **Add project** and give the project a name. On Windows and Linux the name is editable in **Settings**. On macOS use **Rename…**.
+2. Choose its folder and enter a distinct Secure MCP Tunnel ID from the intended ChatGPT workspace. Configure the project's runtime key and any optional permissions, then connect. An authorized runtime key can be entered for more than one project.
+3. In ChatGPT, add a custom MCP server for each tunnel and give each app a distinct name. Choose the matching app when working on a project.
+
+The **Project** selector changes the settings, status and logs displayed in FileMCP. Other connected projects keep running. On Windows and Linux, save edits before switching projects. On upgrade, the first project uses your existing connection, settings and saved credential.
+
+New OpenAI projects get a unique profile and an automatic loopback port by default. Each project with shell enabled can run one long command session concurrently with sessions in other projects. Shell commands run with the current OS user's permissions, so they can reach other projects that account can access.
 
 #### Alternative: Cloudflare Tunnel (macOS)
 
 Expose FileMCP through your own [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/). Cloudflare support is currently macOS only; OAuth is the default authentication method.
 
 1. Install `cloudflared` (`brew install cloudflared`). FileMCP looks next to the app binary, then in `MCP_CLOUDFLARED`, `/opt/homebrew/bin`, `/usr/local/bin`, and `PATH`. It is not bundled.
-2. In Cloudflare Zero Trust, create a remotely-managed tunnel and a public hostname (for example `mcp.example.com`) routing to `http://127.0.0.1:<MCP port>` (default `8008`). Route the **entire hostname**, including `/oauth/*` and `/.well-known/*`, rather than only `/mcp`.
+2. In Cloudflare Zero Trust, create a remotely-managed tunnel and a public hostname (for example `mcp.example.com`) routing to `http://127.0.0.1:<MCP port>`. Choose a fixed port for the local project. Route the **entire hostname**, including `/oauth/*`, `/.well-known/*` and `/mcp`.
 3. In **Connection**, choose *Cloudflare Tunnel (dashboard token)* and enter the tunnel token and public hostname. Alternatively, choose *Cloudflare Tunnel (log in with cloudflared)* to log in and select or create a tunnel. Named tunnels require a local credentials JSON; use dashboard-token mode when that file is unavailable.
 4. Click **Connect** and wait for **Connected**. Copy the endpoint, `https://<hostname>/mcp`, into ChatGPT. Choose **OAuth** with **dynamic client registration (DCR)**; the authorization server advertises public-client authentication (`none`), so no static client secret is required.
 5. When your FileMCP authorization page opens in the browser, review the client, callback and enabled permissions. Use **Copy login code** in the macOS app and paste the code into that page. Only authorize a connection you started, on your own FileMCP hostname. Keep this code private.
 
 FileMCP uses authorization codes with PKCE S256. Access tokens expire after one hour; refresh tokens rotate on use and expire after seven days. A reused refresh token revokes its token family. Approved client registrations and hashed token records are kept in Keychain so an app restart preserves valid sessions. Changing the workspace, enabled permissions or login code requires fresh authorization. Disconnect and use the reset button next to the endpoint to revoke sessions and reset the login code for that hostname.
+
+Give each Cloudflare project its own public hostname, fixed MCP port and tunnel credential. Cloudflare settings and OAuth sessions are stored by project.
 
 The Cloudflare tunnel token and login code are also kept in Keychain. The tunnel token is passed through a private `--token-file`, removed after connection; older `cloudflared` releases without that option fall back to the environment with a warning. Tunnel output is redacted across arbitrary stdout/stderr read boundaries.
 
@@ -282,7 +294,7 @@ The platforms share the core MCP tools but have different interfaces:
 | Appearance toggle | Saved Dark / Light choice | No in-app toggle | No in-app toggle |
 | Providers | OpenAI and Cloudflare | OpenAI | OpenAI |
 | Optional permissions | Shell, Git push and Codex history are separate | Shell control; no separate Git push/history switches | Same as Windows |
-| Settings location | `UserDefaults` | `%LOCALAPPDATA%\FileMCP\settings.json` | `~/.config/filemcp/settings.json` (`$XDG_CONFIG_HOME`) |
+| Project settings location | `UserDefaults` | `%LOCALAPPDATA%\FileMCP\projects.json` | `~/.config/filemcp/projects.json` (`$XDG_CONFIG_HOME`) |
 
 Technical settings live under **Advanced options**.
 
@@ -301,7 +313,7 @@ On macOS, **Allow Git push to remote servers** and **Allow writing to Codex hist
 | Allow writing to Codex history | macOS: separately enables `save_conversation_to_codex`; off by default. |
 | Dark / Light | macOS: changes app appearance and remembers the choice independently of connection settings. |
 | Profile | OpenAI `tunnel-client` profile name; starts with a letter or number, then letters/numbers plus `.`, `_`, `-`, maximum 128 characters. |
-| MCP port | Local loopback port used by the MCP server. |
+| MCP port | Local loopback port. `0` assigns a free port automatically for OpenAI. Cloudflare uses a fixed port. |
 | Health listener | Loopback-only `tunnel-client` health/admin listener. Port `0` requests an ephemeral port. |
 | Git name / Git email | Optional Git identity used by `git_commit`. |
 
@@ -365,13 +377,15 @@ FileMCP discovers the Codex CLI from the normal platform installation paths and 
 run_command(command, cwd="", timeout_seconds=30)
 ```
 
-`run_command` is exposed only when shell-command permission is enabled in FileMCP settings. It is intentionally not placed inside an OS-level sandbox. For longer coding jobs, FileMCP also exposes `start_command`, `read_command_output`, and `cancel_command`: one runtime-owned job can stream bounded output through cursors, report a terminal state and exit code, and be cancelled with descendant cleanup.
+Enable **Allow shell commands** and reconnect FileMCP to expose `run_command` for short, non-interactive commands such as lint, quick tests, and `git worktree` operations. For longer jobs, use `start_command` and poll `read_command_output` until the job reaches a terminal state and `has_more` is false. Check the exit code. Use `cancel_command` to stop the job and its descendants. FileMCP includes this guidance in its MCP instructions while the permission is enabled.
 
 - macOS executes through the user's configured shell, falling back to `/bin/sh`.
 - Windows executes through Windows PowerShell with `-NoProfile -NonInteractive`.
 - Linux executes through the user's login shell (`$SHELL -lc`, falling back to `/bin/sh`) so profile `PATH` additions apply even when FileMCP starts from a desktop launcher.
 
-Only the working directory is constrained to the shared root. Once command execution is enabled, the command itself has the normal permissions of the signed-in user.
+Set `cwd` to a path inside the shared root. The command runs without a FileMCP sandbox and inherits the signed-in user's OS permissions.
+
+If `workspace_context` shows `shell_commands_enabled: true` but ChatGPT does not list `run_command`, `start_command`, `read_command_output`, and `cancel_command`, go to the FileMCP connection in **ChatGPT Plugins** and select **Refresh**. Review and enable the new actions if your workspace requires it, then start a new conversation with `@FileMCP`. An administrator may need to refresh or approve tools for a workspace-managed connection. ChatGPT applies its own action approvals and workspace policies. See [OpenAI's tool refresh guide](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata).
 
 ## Security model
 
@@ -434,7 +448,7 @@ Runtime API keys are never stored in the plain settings file:
 
 - macOS stores the key in Keychain as a generic password.
 - Windows stores the key in Windows Credential Manager as a generic credential.
-- Linux stores the key in the freedesktop Secret Service (attributes `service=FileMCP`, `account=runtime-api-key`) through `secret-tool`, passing it only over pipes. There is no plaintext fallback. Without a keyring the key lives in memory for the session only.
+- Linux stores project keys in the freedesktop Secret Service under `service=FileMCP` through `secret-tool`, passing them only over pipes. Without a keyring the key lives in memory for the session only.
 
 The API key is passed to `tunnel-client` through the child process environment rather than command-line arguments. Active API keys and per-runtime local-auth tokens are redacted from tunnel-client output before FileMCP surfaces it in logs or runtime errors.
 

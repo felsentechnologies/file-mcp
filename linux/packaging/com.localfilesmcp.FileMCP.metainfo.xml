@@ -10,7 +10,7 @@
   <summary>Share a local workspace with ChatGPT through MCP</summary>
   <description>
     <p>
-      FileMCP gives ChatGPT controlled access to one local workspace through the Model Context Protocol.
+      FileMCP gives ChatGPT controlled access to local projects through the Model Context Protocol.
       It can read and modify files, run Git operations and, only when explicitly enabled, run shell commands.
     </p>
     <p>

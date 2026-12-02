@@ -4,11 +4,21 @@ import time
 import urllib.request
 
 URL = 'http://127.0.0.1:18088/mcp'
+SAFE_URL = 'http://127.0.0.1:18089/mcp'
 HEADERS = {'Content-Type': 'application/json', 'X-FileMCP-Local-Token': 'a' * 64}
+MODERN_VERSION = '2026-07-28'
 
-def rpc(method, params):
+def rpc(method, params, *, url=URL, modern=False):
+    headers = HEADERS.copy()
+    if modern:
+        headers.update({'MCP-Protocol-Version': MODERN_VERSION, 'Mcp-Method': method})
+        params = {**params, '_meta': {
+            'io.modelcontextprotocol/protocolVersion': MODERN_VERSION,
+            'io.modelcontextprotocol/clientInfo': {'name': 'test', 'version': '1'},
+            'io.modelcontextprotocol/clientCapabilities': {},
+        }}
     payload = json.dumps({'jsonrpc': '2.0', 'id': 100, 'method': method, 'params': params}).encode()
-    with urllib.request.urlopen(urllib.request.Request(URL, data=payload, headers=HEADERS), timeout=10) as response:
+    with urllib.request.urlopen(urllib.request.Request(url, data=payload, headers=headers), timeout=10) as response:
         value = json.load(response)
     assert 'error' not in value, value
     return value['result']
@@ -20,6 +30,17 @@ def call(name, args):
     if name in schemas:
         assert set(result) == set(schemas[name]['required']), result
     return result
+
+shell_tools = {'run_command', 'start_command', 'read_command_output', 'cancel_command'}
+for url, enabled in ((URL, True), (SAFE_URL, False)):
+    instructions = rpc('initialize', {'protocolVersion': '2025-11-25'}, url=url)['instructions']
+    assert rpc('server/discover', {}, url=url, modern=True)['instructions'] == instructions
+    assert f"Shell commands are {'enabled' if enabled else 'disabled'} in FileMCP" in instructions
+    names = {tool['name'] for tool in rpc('tools/list', {}, url=url, modern=True)['tools']}
+    for name in shell_tools:
+        assert (name in instructions) == (name in names) == enabled, (url, name)
+    context = rpc('tools/call', {'name': 'workspace_context', 'arguments': {}}, url=url)['structuredContent']
+    assert context['shell_commands_enabled'] is enabled, url
 
 schemas = {t['name']: t['outputSchema'] for t in rpc('tools/list', {})['tools']}
 for name in ('edit_file', 'apply_patch', 'workspace_context', 'start_command', 'read_command_output', 'cancel_command'):

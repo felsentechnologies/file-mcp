@@ -21,6 +21,12 @@ public static class ApiKeyStores
     public static IApiKeyStore CreateDefault() => FileMcpPlatform.IsWindows
         ? new WindowsCredentialStore()
         : new SecretServiceCredentialStore();
+
+    internal static IApiKeyStore ForProject(Guid id, bool usesLegacyCredential) => usesLegacyCredential
+        ? CreateDefault()
+        : FileMcpPlatform.IsWindows
+            ? new WindowsCredentialStore($"FileMCP/projects/{id:N}/runtime-api-key")
+            : new SecretServiceCredentialStore(account: $"project-{id:N}-runtime-api-key");
 }
 
 /// <summary>

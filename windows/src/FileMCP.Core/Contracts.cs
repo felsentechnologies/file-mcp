@@ -77,7 +77,7 @@ public sealed class FileMcpException(string message) : Exception(message);
 
 internal sealed record ToolCallOutput(JsonArray Content, JsonObject StructuredContent);
 
-public sealed class FileMcpSettings
+public sealed record FileMcpSettings
 {
     public string TunnelId { get; set; } = "";
     public string Profile { get; set; } = "filemcp";

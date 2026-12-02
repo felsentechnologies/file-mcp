@@ -53,6 +53,7 @@ internal static partial class Program
             await TestGitSafetyAsync(root);
             await TestHttpAndMcpAsync(root);
             await TestRuntimeAsync(root);
+            await TestProjectsAsync(root);
             Console.WriteLine($"{Platform}-core-tests: ok ({_assertions} assertions)");
             return 0;
         }
@@ -781,6 +782,54 @@ internal static partial class Program
         var instructions = discoverJson["result"]!["instructions"]!.GetValue<string>();
         Assert(instructions.Contains("search_code", StringComparison.Ordinal) && instructions.Contains("repo_overview", StringComparison.Ordinal) && instructions.Contains("apply_patch", StringComparison.Ordinal) && instructions.Contains("workspace_context", StringComparison.Ordinal), "modern coding-workflow instructions");
 
+        async Task CheckShellAdvertisementAsync(int serverPort, bool enabled, string modernInstructions, JsonArray tools)
+        {
+            var initialize = await SendHttpAsync(serverPort, "POST", "/mcp", AuthHeaders(token), """
+                {"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}
+                """);
+            var legacyInstructions = JsonNode.Parse(HttpBody(initialize))!["result"]!["instructions"]!.GetValue<string>();
+            Assert(legacyInstructions == modernInstructions, "legacy and modern shell guidance match");
+            Assert(modernInstructions.Contains($"Shell commands are {(enabled ? "enabled" : "disabled")} in FileMCP", StringComparison.Ordinal), "MCP reports local shell permission");
+            foreach (var name in new[] { "run_command", "start_command", "read_command_output", "cancel_command" })
+            {
+                Assert(modernInstructions.Contains(name, StringComparison.Ordinal) == enabled, $"instructions match permission for {name}");
+                Assert(tools.Any(tool => tool!["name"]!.GetValue<string>() == name) == enabled, $"advertised tools match permission for {name}");
+            }
+
+            var contextResponse = await SendHttpAsync(serverPort, "POST", "/mcp", AuthHeaders(token), """
+                {"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"workspace_context","arguments":{}}}
+                """);
+            var context = JsonNode.Parse(HttpBody(contextResponse))!["result"]!["structuredContent"]!;
+            Assert(context["shell_commands_enabled"]!.GetValue<bool>() == enabled, "workspace context matches the advertised local shell permission");
+
+            var command = IsWindows ? "Write-Output 'hello' | ForEach-Object { $_.ToUpperInvariant() }" : "printf hello | tr '[:lower:]' '[:upper:]'";
+            var body = new JsonObject
+            {
+                ["jsonrpc"] = "2.0", ["id"] = 7, ["method"] = "tools/call",
+                ["params"] = Obj(("name", "run_command"), ("arguments", Obj(("command", command)))),
+            };
+            var response = JsonNode.Parse(HttpBody(await SendHttpAsync(serverPort, "POST", "/mcp", AuthHeaders(token), body.ToJsonString())))!;
+            if (enabled)
+            {
+                var output = response["result"]!["structuredContent"]!["result"]!.GetValue<string>();
+                Assert(output.Contains("exit_code: 0", StringComparison.Ordinal) && output.Contains("HELLO", StringComparison.Ordinal), "enabled shell pipeline runs over MCP");
+            }
+            else
+            {
+                Assert(response["error"]?["code"]?.GetValue<int>() == -32602, "cached shell tool call is rejected while disabled");
+            }
+        }
+
+        await CheckShellAdvertisementAsync(port, false, instructions, modernJson["result"]!["tools"]!.AsArray());
+        var enabledPort = (ushort)FreePort();
+        await using var enabledServer = new LocalMcpServer(enabledPort, workspace, "", "", true, token, _ => { });
+        await enabledServer.StartAsync();
+        var enabledDiscovery = await SendHttpAsync(enabledPort, "POST", "/mcp", discoverHeaders, discoverBody.ToJsonString());
+        var enabledInstructions = JsonNode.Parse(HttpBody(enabledDiscovery))!["result"]!["instructions"]!.GetValue<string>();
+        var enabledListing = await SendHttpAsync(enabledPort, "POST", "/mcp", modernHeaders, modernBody.ToJsonString());
+        var enabledTools = JsonNode.Parse(HttpBody(enabledListing))!["result"]!["tools"]!.AsArray();
+        await CheckShellAdvertisementAsync(enabledPort, true, enabledInstructions, enabledTools);
+
         var badHost = await SendHttpAsync(port, "POST", "/mcp", AuthHeaders(token), "", host: "evil.example");
         Assert(badHost.StartsWith("HTTP/1.1 403 Forbidden", StringComparison.Ordinal), "host validation");
         Console.WriteLine($"{Platform}-http-mcp: ok");
@@ -806,25 +855,18 @@ internal static partial class Program
             Assert(!captureText.Contains("LOG_HTTP_RAW_UNSAFE=true", StringComparison.Ordinal) && !captureText.Contains("MCP_SERVER_URL=http://evil", StringComparison.Ordinal), "dangerous tunnel env not inherited");
             Assert(!logs.ToString().Contains("sk-runtime-test-secret", StringComparison.Ordinal), "api key redacted");
             Assert(!System.Text.RegularExpressions.Regex.IsMatch(logs.ToString(), "[0-9a-f]{64}"), "local token redacted");
-            if (!IsWindows)
             {
-                // Windows named mutexes are thread-reentrant, so this in-process contention check is Unix-only (flock).
-                var competing = new LocalMcpRuntime(Path.Combine(root, "runtime-profiles-competing"));
-                try
-                {
-                    await competing.StartAsync(config with { Port = (ushort)FreePort() });
-                    Assert(competing.State.Status == LocalMcpRuntimeStatus.Failed && competing.State.Error!.Contains("already in use", StringComparison.Ordinal), "profile lock prevents concurrent use");
-                }
-                finally { await competing.DisposeAsync(); }
+                await using var competing = new LocalMcpRuntime(Path.Combine(root, "runtime-profiles-competing"));
+                await competing.StartAsync(config with { Port = (ushort)FreePort() });
+                Assert(competing.State.Status == LocalMcpRuntimeStatus.Failed && competing.State.Error!.Contains("already in use", StringComparison.Ordinal), "profile lock prevents concurrent use");
+                await competing.StartAsync(config with { Port = 0, Profile = "different-runtime-profile" });
+                Assert(competing.State.Status == LocalMcpRuntimeStatus.Failed && competing.State.Error!.Contains("This tunnel is already in use", StringComparison.Ordinal), "a duplicate tunnel is rejected even with another profile");
             }
             await runtime.StopAsync();
             Assert(runtime.State.Status == LocalMcpRuntimeStatus.Stopped, "runtime stopped");
-            if (!IsWindows)
-            {
-                await runtime.StartAsync(config with { Port = (ushort)FreePort() });
-                Assert(runtime.State.Status == LocalMcpRuntimeStatus.Running, "profile lock released after stop");
-                await runtime.StopAsync();
-            }
+            await runtime.StartAsync(config with { Port = (ushort)FreePort() });
+            Assert(runtime.State.Status == LocalMcpRuntimeStatus.Running, "profile and tunnel locks released after stop");
+            await runtime.StopAsync();
         }
         finally
         {
@@ -1100,6 +1142,8 @@ internal static partial class Program
         {
             var profile = ValueAfter(args, "--profile"); var profileDir = ValueAfter(args, "--profile-dir");
             Directory.CreateDirectory(profileDir); File.WriteAllText(Path.Combine(profileDir, profile + ".yaml"), "control_plane:\n  api_key: env:CONTROL_PLANE_API_KEY\n");
+            if (Environment.GetEnvironmentVariable("MCP_TEST_PROJECT_CAPTURE_DIR") is { Length: > 0 } projectCapture)
+                File.WriteAllLines(Path.Combine(projectCapture, profile), [ValueAfter(args, "--mcp-server-url"), token]);
             Console.WriteLine("init-ok " + apiKey + " " + token); return 0;
         }
         if (args[0] == "doctor") { Console.WriteLine("doctor-ok " + apiKey + " " + token); return 0; }
